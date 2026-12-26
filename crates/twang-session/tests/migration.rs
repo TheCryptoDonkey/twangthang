@@ -90,11 +90,11 @@ fn approved() -> Identity {
     )
 }
 fn signed_until(runtime: &Identity, until: u64) -> Identity {
-    let persona = decented_net::Keys::generate();
+    let persona = nostr::Keys::generate();
     let event = decented_signet::attestation::unsigned_attestation(
         twang_session::net::APP_TAG,
         &persona.public_key(),
-        &runtime.pubkey(),
+        &nostr::PublicKey::from_byte_array(runtime.pubkey().to_bytes()),
         until - decented_signet::attestation::VALIDITY_SECS,
     )
     .sign_with_keys(&persona)
@@ -105,7 +105,7 @@ fn signed_until(runtime: &Identity, until: u64) -> Identity {
 }
 fn admission() -> PersonaCheck {
     PersonaCheck::new(|p| {
-        let key = decented_net::PublicKey::from_slice(&p.pubkey).map_err(|e| e.to_string())?;
+        let key = nostr::PublicKey::from_byte_array(p.pubkey);
         decented_signet::attestation::verify_attestation(
             twang_session::net::APP_TAG,
             p.attestation.as_deref().ok_or("missing attestation")?,

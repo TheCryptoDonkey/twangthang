@@ -2467,7 +2467,7 @@ mod presence_tests {
         lobby: LobbyScreen,
         h: Harness,
         sam: Keys,
-        sam_rt: Keys,
+        sam_rt: decented_net::Keys,
         members: Vec<EpochMember>,
         host: Hostile,
     }
@@ -2477,8 +2477,8 @@ mod presence_tests {
     /// its own seat honestly. Sam is one of the viewer's Kin.
     fn ghost_lobby() -> Ghost {
         let mut host = hostile_join(2);
-        let (sam, sam_rt) = (Keys::generate(), Keys::generate());
-        let sam_att = attest(&sam, &sam_rt.public_key(), crate::online::persona::unix_now());
+        let (sam, sam_rt) = (Keys::generate(), decented_net::Keys::generate());
+        let sam_att = attest(&sam, &nostr::PublicKey::from_byte_array(sam_rt.public_key().to_bytes()), crate::online::persona::unix_now());
         let members = vec![
             Hostile::member(0, host.host_rt.public_key().to_bytes(), [7; 32], "Host"),
             Hostile::member(1, sam_rt.public_key().to_bytes(), [8; 32], "Sam"),
@@ -2571,7 +2571,7 @@ mod presence_tests {
     fn a_ghost_seat_shows_no_persona_and_matches_no_contact() {
         let mut g = ghost_lobby();
         // Sam is one of my invited contacts: a ghost must not turn that into "joined".
-        let info = decented_signet::PersonaInfo { persona: g.sam.public_key(), runtime: g.sam_rt.public_key(), valid_from: 0, valid_until: u64::MAX };
+        let info = decented_signet::PersonaInfo { persona: g.sam.public_key(), runtime: nostr::PublicKey::from_byte_array(g.sam_rt.public_key().to_bytes()), valid_from: 0, valid_until: u64::MAX };
         g.lobby.panel.mark_invited(info.persona);
         frames(&mut g.lobby, &mut g.h, 6.5);
         let sam = row(&g.lobby, "Sam");

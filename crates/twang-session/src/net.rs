@@ -114,7 +114,7 @@ pub struct JoinInfo {
 /// key the link proved, at unix time `now`; `None` if it does not verify.
 fn verified_persona_key(link: &PeerPersona, now: u64) -> Option<[u8; 32]> {
     let json = link.attestation.as_deref()?;
-    let runtime = decented_net::PublicKey::from_slice(&link.pubkey).ok()?;
+    let runtime = nostr::PublicKey::from_byte_array(link.pubkey);
     let info = decented_signet::verify_attestation(APP_TAG, json.as_bytes(), &runtime, now).ok()?;
     Some(info.persona.to_bytes())
 }
@@ -541,6 +541,17 @@ impl PinnedJoin {
     }
 }
 
+// The current lobby wire format has no relayed label. Decline that path
+// before exposing a peer instead of reporting it as a direct connection.
+fn supported_path(path: PathKind) -> Option<LinkPath> {
+    match path {
+        PathKind::Lan => Some(LinkPath::Lan),
+        PathKind::Direct => Some(LinkPath::Direct),
+        PathKind::Virtual => Some(LinkPath::Bluetooth),
+        PathKind::Relayed => None,
+    }
+}
+
 impl HostTransport for QuicHost {
     /// A virtual (Bluetooth) host with Fray's door key on signs every
     /// non-session welcome with its handle's one-time door key.
@@ -555,10 +566,9 @@ impl HostTransport for QuicHost {
                 HostEvent::Ready { .. } => self.ready = true,
                 HostEvent::Failed { reason } => self.failure = Some(reason),
                 HostEvent::PeerJoined { peer, path, pubkey, attestation, inbox_relays, admitted_by, .. } => {
-                    let path = match path {
-                        PathKind::Lan => LinkPath::Lan,
-                        PathKind::Direct => LinkPath::Direct,
-                        PathKind::Virtual => LinkPath::Bluetooth,
+                    let Some(path) = supported_path(path) else {
+                        h.disconnect(peer);
+                        continue;
                     };
                     let persona = PeerPersona { pubkey: pubkey.to_bytes(), attestation, inbox_relays };
                     if let Some(gate) = self.gate.as_mut() {
@@ -583,20 +593,20 @@ impl HostTransport for QuicHost {
                 HostEvent::PeerLeft { peer, reason } => {
                     let was_admitted = self.admitted.remove(&peer.0).is_some();
                     self.migration_peers.remove(&peer.0);
-                    if self.gate.is_some() && !was_admitted {
-                        continue; // the gate refused it: the game never saw it join
+                    if !was_admitted {
+                        continue; // the game never saw it join
                     }
                     log::info!("[session] {peer} left: {reason:?}");
                     return Some(HostNetEvent::Left { peer: peer.0 });
                 }
                 HostEvent::Reliable { peer, bytes } => {
-                    if self.gate.is_some() && !self.admitted.contains_key(&peer.0) {
+                    if !self.admitted.contains_key(&peer.0) {
                         continue;
                     }
                     return Some(HostNetEvent::Reliable { peer: peer.0, bytes: bytes.to_vec() })
                 }
                 HostEvent::Lossy { peer, bytes } => {
-                    if self.gate.is_some() && !self.admitted.contains_key(&peer.0) {
+                    if !self.admitted.contains_key(&peer.0) {
                         continue;
                     }
                     return Some(HostNetEvent::Lossy { peer: peer.0, bytes: bytes.to_vec() })
@@ -750,11 +760,11 @@ impl ClientTransport for QuicClient {
                 attestation,
                 inbox_relays,
             } => {
-                self.path = Some(match path {
-                    PathKind::Lan => LinkPath::Lan,
-                    PathKind::Direct => LinkPath::Direct,
-                    PathKind::Virtual => LinkPath::Bluetooth,
-                });
+                let Some(path) = supported_path(path) else {
+                    self.close();
+                    return Some(ClientNetEvent::Failed("This version cannot join via a relay.".into()));
+                };
+                self.path = Some(path);
                 self.migration_host = Some(PeerPersona {
                     pubkey: host_pubkey.to_bytes(),
                     attestation: attestation.clone(),
@@ -809,6 +819,14 @@ impl ClientTransport for QuicClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_report_paths_represented_in_the_lobby() {
+        assert_eq!(supported_path(PathKind::Lan), Some(LinkPath::Lan));
+        assert_eq!(supported_path(PathKind::Direct), Some(LinkPath::Direct));
+        assert_eq!(supported_path(PathKind::Virtual), Some(LinkPath::Bluetooth));
+        assert_eq!(supported_path(PathKind::Relayed), None);
+    }
 
     /// The game's config bounds the lossy send queue, keeps the namespace and
     /// leaves the reliable budget at Fray's default; nearby-only keeps the bound.
