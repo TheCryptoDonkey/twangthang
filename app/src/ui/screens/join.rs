@@ -181,7 +181,7 @@ fn rejected(r: &RejectReason) -> String {
     match r {
         RejectReason::Full => "Room full. Ask the host to make space, or start your own game.".into(),
         RejectReason::InProgress => "That game has already started. Wait for the next round.".into(),
-        RejectReason::Version => "The host is running a different version of the game. Both of you need the latest version.".into(),
+        RejectReason::Version => "Someone in this room is using a different version. Ask everyone to update and try again.".into(),
         RejectReason::Unverified => REFUSED_TEXT.into(),
     }
 }

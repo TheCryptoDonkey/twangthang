@@ -1248,11 +1248,14 @@ mod review_regressions {
         .unwrap()
     }
     fn joined(id: u64) -> Event {
+        joined_via(id, LinkPath::Direct)
+    }
+    fn joined_via(id: u64, path: LinkPath) -> Event {
         Event::Joined(Player {
             id: PlayerId(id),
             identity: Some(legacy::public_key(id as u8)),
             metadata: PeerInfo {
-                path: LinkPath::Direct,
+                path,
                 rtt_ms: Some(12),
                 attestation: b"synthetic fixture".to_vec(),
                 inbox_relays: vec![],
@@ -1387,6 +1390,40 @@ mod review_regressions {
         assert!(restored.host.players.values().next().unwrap().relay_label);
         bytes[RELAY_MAGIC.len()] |= 0x80;
         assert!(TwangAuthority::restore(&c, &bytes).is_err());
+    }
+
+    #[test]
+    fn bluetooth_accept_after_restore_checks_the_current_relay_roster() {
+        let c = config();
+        for capable in [false, true] {
+            let mut a = TwangAuthority::init(&c, 41).unwrap();
+            let t = Time::at_tick(1, 100).unwrap();
+            clock(&mut a, 1);
+            // Reverse the member order relative to the connection order.
+            for (id, path) in [(2, LinkPath::Bluetooth), (1, LinkPath::Relayed)] {
+                a.on_event(t, joined_via(id, path)).unwrap();
+                let hello = crate::proto::ToHost::Hello {
+                    name: format!("Guest {id}"), style: crate::Style::palette(id as u8), nonce: [id as u8; 32],
+                };
+                let bytes = if id == 1 || capable {
+                    crate::proto::encode_hello(&hello)
+                } else {
+                    crate::proto::encode(&hello)
+                }.unwrap();
+                a.on_event(t, Event::Message { player: PlayerId(id), delivery: Delivery::Reliable, bytes }).unwrap();
+            }
+            a.tick(t).unwrap();
+            let mut restored = TwangAuthority::restore(&c, &a.checkpoint().unwrap()).unwrap();
+            assert_eq!(restored.host.player_count(), 1);
+            assert_eq!(restored.host.pending.len(), 1);
+            clock(&mut restored, 2);
+            let t = Time::at_tick(2, 100).unwrap();
+            restored.on_event(t, Event::Control(Control::Accept(2).to_bytes().unwrap())).unwrap();
+            restored.tick(t).unwrap();
+            assert!(restored.host.pending.is_empty());
+            assert_eq!(restored.host.player_count(), if capable { 2 } else { 1 });
+            assert!(restored.host.lobby().players.iter().any(|p| p.link == crate::proto::LinkKind::Relayed));
+        }
     }
 
     #[test]
