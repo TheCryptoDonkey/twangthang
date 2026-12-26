@@ -1391,8 +1391,9 @@ mod review_regressions {
         assert!(bytes.starts_with(RELAY_MAGIC));
         let restored = TwangAuthority::restore(&c, &bytes).unwrap();
         assert!(restored.host.players.values().next().unwrap().relay_label);
-        let mut missing = bytes.clone();
-        missing[RELAY_MAGIC.len()] = 0;
+        // A legacy envelope omits the entire two-byte capability mask.
+        let mut missing = MAGIC.to_vec();
+        missing.extend_from_slice(&bytes[RELAY_MAGIC.len() + 2..]);
         assert!(TwangAuthority::restore(&c, &missing).is_err());
         bytes[RELAY_MAGIC.len()] |= 0x80;
         assert!(TwangAuthority::restore(&c, &bytes).is_err());
