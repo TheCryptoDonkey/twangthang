@@ -546,14 +546,12 @@ impl PinnedJoin {
     }
 }
 
-// The current lobby wire format has no relayed label. Decline that path
-// before exposing a peer instead of reporting it as a direct connection.
-fn supported_path(path: PathKind) -> Option<LinkPath> {
+fn link_path(path: PathKind) -> LinkPath {
     match path {
-        PathKind::Lan => Some(LinkPath::Lan),
-        PathKind::Direct => Some(LinkPath::Direct),
-        PathKind::Virtual => Some(LinkPath::Bluetooth),
-        PathKind::Relayed => None,
+        PathKind::Lan => LinkPath::Lan,
+        PathKind::Direct => LinkPath::Direct,
+        PathKind::Virtual => LinkPath::Bluetooth,
+        PathKind::Relayed => LinkPath::Relayed,
     }
 }
 
@@ -571,10 +569,7 @@ impl HostTransport for QuicHost {
                 HostEvent::Ready { .. } => self.ready = true,
                 HostEvent::Failed { reason } => self.failure = Some(reason),
                 HostEvent::PeerJoined { peer, path, pubkey, attestation, inbox_relays, admitted_by, .. } => {
-                    let Some(path) = supported_path(path) else {
-                        h.disconnect(peer);
-                        continue;
-                    };
+                    let path = link_path(path);
                     let persona = PeerPersona { pubkey: pubkey.to_bytes(), attestation, inbox_relays };
                     if let Some(gate) = self.gate.as_mut() {
                         let join = JoinInfo {
@@ -765,11 +760,7 @@ impl ClientTransport for QuicClient {
                 attestation,
                 inbox_relays,
             } => {
-                let Some(path) = supported_path(path) else {
-                    self.close();
-                    return Some(ClientNetEvent::Failed("This version cannot join via a relay.".into()));
-                };
-                self.path = Some(path);
+                self.path = Some(link_path(path));
                 self.migration_host = Some(PeerPersona {
                     pubkey: host_pubkey.to_bytes(),
                     attestation: attestation.clone(),
@@ -837,11 +828,11 @@ mod tests {
     }
 
     #[test]
-    fn only_report_paths_represented_in_the_lobby() {
-        assert_eq!(supported_path(PathKind::Lan), Some(LinkPath::Lan));
-        assert_eq!(supported_path(PathKind::Direct), Some(LinkPath::Direct));
-        assert_eq!(supported_path(PathKind::Virtual), Some(LinkPath::Bluetooth));
-        assert_eq!(supported_path(PathKind::Relayed), None);
+    fn distinguish_relay_from_direct_on_both_ends() {
+        assert_eq!(link_path(PathKind::Lan), LinkPath::Lan);
+        assert_eq!(link_path(PathKind::Direct), LinkPath::Direct);
+        assert_eq!(link_path(PathKind::Virtual), LinkPath::Bluetooth);
+        assert_eq!(link_path(PathKind::Relayed), LinkPath::Relayed);
     }
 
     /// The game's config bounds the lossy send queue, keeps the namespace and

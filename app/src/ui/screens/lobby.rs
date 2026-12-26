@@ -357,7 +357,7 @@ impl LobbyScreen {
         let guests: Vec<_> = m.lobby().map(|l| l.players.into_iter().filter(|p| !p.bot && p.slot != me).collect()).unwrap_or_default();
         if !guests.is_empty() {
             lines.push(migration::REJOIN.to_string());
-            let away: Vec<String> = guests.iter().filter(|p| p.link == LinkKind::Direct).map(|p| p.name.clone()).collect();
+            let away: Vec<String> = guests.iter().filter(|p| matches!(p.link, LinkKind::Direct | LinkKind::Relayed)).map(|p| p.name.clone()).collect();
             if !away.is_empty() {
                 lines.push(migration::not_on_wifi(&away));
             }
@@ -1243,6 +1243,7 @@ fn link_label(k: LinkKind) -> &'static str {
         LinkKind::Local => "HOST",
         LinkKind::Lan => "LAN",
         LinkKind::Direct => "DIRECT",
+        LinkKind::Relayed => "RELAYED",
         LinkKind::Bluetooth => "BT",
     }
 }
@@ -1831,6 +1832,7 @@ impl Screen for LobbyScreen {
                 let via = match pend.link {
                     LinkKind::Lan => "Confirming · same Wi-Fi",
                     LinkKind::Bluetooth => "Confirming · Bluetooth",
+                    LinkKind::Relayed => "Confirming · via relay",
                     _ => "Confirming · via the internet",
                 };
                 p.text(Pos2::new(r.min.x + 50.0, r.center().y + 10.0), Align2::LEFT_CENTER, via, theme::body(11.5), theme::TEXT_FAINT);

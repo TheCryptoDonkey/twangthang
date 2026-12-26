@@ -16,6 +16,11 @@ use std::sync::{Arc, Mutex};
 use twang_core::Tunables;
 
 const MAGIC: &[u8] = b"twang/fray-authority/v1\0";
+// v2 keeps the per-link Hello capability outside the LAN migration image.
+// A bit for each member in canonical order covers seated and held Hellos.
+// Keep producing and accepting v1 when there are no capabilities.
+const RELAY_MAGIC: &[u8] = b"twang/fray-authority/v2\0";
+const _: () = assert!(MAX_CONNECTIONS <= u16::BITS as usize);
 // The dedicated transport admits eight remote links, alongside eight local
 // bot links. A kicked bot stays mapped until its ordered Left arrives.
 const MAX_CONNECTIONS: usize = 2 * MAX_PLAYERS;
@@ -553,15 +558,27 @@ impl TwangAuthority {
             binding,
             game,
         };
+        let mut labels = 0u16;
+        for (i, member) in image.members.iter().enumerate() {
+            let peer = member.logical;
+            let seated = self.host.peer_slot.get(&peer).and_then(|s| self.host.players.get(s));
+            let held = self.host.pending.get(&peer).and_then(|p| p.hello.as_ref());
+            if seated.is_some_and(|p| p.relay_label) || held.is_some_and(|h| h.relay_label) {
+                labels |= 1 << i;
+            }
+        }
+        let mut bytes = if labels == 0 { MAGIC.to_vec() } else { RELAY_MAGIC.to_vec() };
+        if labels != 0 {
+            bytes.extend_from_slice(&labels.to_be_bytes());
+        }
         if options(MAX_CHECKPOINT_BYTES)
             .serialized_size(&image)
             .map_err(|_| AuthorityError::fault("checkpoint size"))?
-            .checked_add(MAGIC.len() as u64)
+            .checked_add(bytes.len() as u64)
             .is_none_or(|n| n > MAX_CHECKPOINT_BYTES as u64)
         {
             return Err(AuthorityError::fault("checkpoint bounds"));
         }
-        let mut bytes = MAGIC.to_vec();
         bytes.extend(
             options(MAX_CHECKPOINT_BYTES)
                 .serialize(&image)
@@ -620,11 +637,18 @@ impl Authority for TwangAuthority {
     }
     fn restore(config: &[u8], bytes: &[u8]) -> Result<Self, AuthorityError> {
         let parsed = AuthorityConfig::parse(config)?;
-        if bytes.len() > MAX_CHECKPOINT_BYTES || !bytes.starts_with(MAGIC) {
-            return Err(bad(ErrorCode::InvalidCheckpoint, "checkpoint bounds/magic"));
+        if bytes.len() > MAX_CHECKPOINT_BYTES {
+            return Err(bad(ErrorCode::InvalidCheckpoint, "checkpoint bounds"));
         }
+        let (body, labels) = if let Some(body) = bytes.strip_prefix(MAGIC) {
+            (body, 0)
+        } else if let Some([hi, lo, body @ ..]) = bytes.strip_prefix(RELAY_MAGIC) {
+            (body, u16::from_be_bytes([*hi, *lo]))
+        } else {
+            return Err(bad(ErrorCode::InvalidCheckpoint, "checkpoint magic"));
+        };
         let image: Image = options(MAX_CHECKPOINT_BYTES)
-            .deserialize(&bytes[MAGIC.len()..])
+            .deserialize(body)
             .map_err(|_| bad(ErrorCode::InvalidCheckpoint, "checkpoint encoding"))?;
         if image.schema != 1 {
             return Err(bad(ErrorCode::UnsupportedVersion, "checkpoint schema"));
@@ -725,6 +749,24 @@ impl Authority for TwangAuthority {
             {
                 return Err(bad(ErrorCode::InvalidCheckpoint, "pending persona binding"));
             }
+        }
+        for (i, member) in members.values().enumerate() {
+            if labels & (1 << i) == 0 {
+                continue;
+            }
+            let peer = member.logical;
+            if let Some(player) = host.peer_slot.get(&peer).and_then(|s| host.players.get_mut(s)) {
+                player.relay_label = true;
+            } else if let Some(hello) = host.pending.get_mut(&peer).and_then(|p| p.hello.as_mut()) {
+                hello.relay_label = true;
+            } else {
+                return Err(bad(ErrorCode::InvalidCheckpoint, "missing Hello for relay label"));
+            }
+        }
+        if host.players.values().any(|p| p.link == crate::proto::LinkKind::Relayed)
+            && host.players.values().any(|p| !p.relay_label)
+        {
+            return Err(bad(ErrorCode::InvalidCheckpoint, "incompatible relay lobby"));
         }
         let authority = Self {
             host,
@@ -1324,6 +1366,29 @@ mod review_regressions {
             checkpoint::checkpoint(&native).unwrap().1
         );
     }
+    #[test]
+    fn relay_negotiation_survives_dedicated_restore() {
+        let c = config();
+        let mut a = TwangAuthority::init(&c, 41).unwrap();
+        let t = Time::at_tick(1, 100).unwrap();
+        clock(&mut a, 1);
+        a.on_event(t, joined(1)).unwrap();
+        let hello = crate::proto::ToHost::Hello {
+            name: "Guest".into(), style: crate::Style::palette(0), nonce: [7; 32],
+        };
+        a.on_event(t, Event::Message {
+            player: PlayerId(1), delivery: Delivery::Reliable,
+            bytes: crate::proto::encode_hello(&hello).unwrap(),
+        }).unwrap();
+        a.tick(t).unwrap();
+        let mut bytes = a.checkpoint().unwrap();
+        assert!(bytes.starts_with(RELAY_MAGIC));
+        let restored = TwangAuthority::restore(&c, &bytes).unwrap();
+        assert!(restored.host.players.values().next().unwrap().relay_label);
+        bytes[RELAY_MAGIC.len()] |= 0x80;
+        assert!(TwangAuthority::restore(&c, &bytes).is_err());
+    }
+
     #[test]
     fn canonical_pending_metadata_cannot_bypass_join_invariants() {
         let c = config();

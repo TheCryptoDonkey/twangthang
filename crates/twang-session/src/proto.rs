@@ -432,7 +432,7 @@ pub struct LobbyPlayer {
     pub name: String,
     pub style: Style,
     pub ready: bool,
-    /// "lan", "direct" or "local".
+    /// How the player reached the host.
     pub link: LinkKind,
     pub rtt_ms: Option<u32>,
     /// The seat's handicap in tenths (5..=15, default 10).
@@ -450,6 +450,8 @@ pub enum LinkKind {
     /// A Bluetooth LE link (off-grid play). Appended last: the wire index of
     /// the older variants is unchanged.
     Bluetooth,
+    /// Only sent to peers that advertised relay labels in their Hello.
+    Relayed,
 }
 
 /// A joiner still on the "Join X's game?" screen: shown as "joining…", and
@@ -578,6 +580,30 @@ pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, WireError> {
     Ok(out)
 }
 
+// v14 decoders explicitly allow trailing bytes. Append the capability to the
+// existing Hello so older hosts can still read it without a second round trip.
+// Only an exact extension after the entire message opts in, never a matching
+// nonce suffix. It says nothing about the route actually taken.
+const RELAY_LABEL_V1: &[u8] = b"TW-RLY1";
+
+pub(crate) fn encode_hello(hello: &ToHost) -> Result<Vec<u8>, WireError> {
+    debug_assert!(matches!(hello, ToHost::Hello { .. }));
+    let mut bytes = encode(hello)?;
+    bytes.extend_from_slice(RELAY_LABEL_V1);
+    if bytes.len() > MAX_MSG {
+        return Err(WireError::TooLarge(bytes.len()));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn supports_relay_label(hello: &ToHost, bytes: &[u8]) -> bool {
+    matches!(hello, ToHost::Hello { .. })
+        && bytes.ends_with(RELAY_LABEL_V1)
+        && bincode::serialized_size(hello).is_ok_and(|len| {
+            bytes.len() == 1 + len as usize + RELAY_LABEL_V1.len()
+        })
+}
+
 /// Decode, checking the version byte and the size cap.
 pub fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, WireError> {
     if bytes.len() > MAX_MSG {
@@ -668,8 +694,24 @@ mod tests {
     }
 
     #[test]
+    fn hello_extension_preserves_v14_and_requires_an_exact_capability() {
+        let mut nonce = [3; 32];
+        nonce[25..].copy_from_slice(RELAY_LABEL_V1);
+        let hello = ToHost::Hello { name: "Guest".into(), style: Style::palette(1), nonce };
+        let old = encode(&hello).unwrap();
+        let current = encode_hello(&hello).unwrap();
+        assert_eq!(decode::<ToHost>(&current), Ok(hello.clone()));
+        assert_eq!(current.strip_suffix(RELAY_LABEL_V1), Some(old.as_slice()));
+        assert!(!supports_relay_label(&hello, &old));
+        assert!(supports_relay_label(&hello, &current));
+        assert!(!supports_relay_label(&hello, &[current, RELAY_LABEL_V1.to_vec()].concat()));
+        assert_eq!(variant_index(&LinkKind::Bluetooth), 3);
+        assert_eq!(variant_index(&LinkKind::Relayed), 4);
+    }
+
+    #[test]
     fn link_kind_bluetooth_round_trips_in_a_full_lobby_under_the_cap() {
-        for k in [LinkKind::Local, LinkKind::Lan, LinkKind::Direct, LinkKind::Bluetooth] {
+        for k in [LinkKind::Local, LinkKind::Lan, LinkKind::Direct, LinkKind::Bluetooth, LinkKind::Relayed] {
             let m = ToClient::Lobby(LobbyView {
                 room_name: "R".into(),
                 players: vec![LobbyPlayer { slot: 1, name: "A".into(), style: Style::two([255, 0, 128], [0, 255, 200]), ready: false, link: k, rtt_ms: None, handicap: 10, bot: false }],
@@ -1132,8 +1174,8 @@ mod tests {
         assert!(encode(&state).unwrap().len() <= MAX_MSG);
     }
 
-    /// The index bincode gives a `ToClient` variant (the four bytes after the version byte).
-    fn variant_index(m: &ToClient) -> u32 {
+    /// The index bincode gives an enum variant (the four bytes after the version byte).
+    fn variant_index(m: &impl Serialize) -> u32 {
         let b = encode(m).unwrap();
         u32::from_le_bytes(b[1..5].try_into().unwrap())
     }
