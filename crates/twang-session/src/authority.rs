@@ -751,10 +751,13 @@ impl Authority for TwangAuthority {
             }
         }
         for (i, member) in members.values().enumerate() {
+            let peer = member.logical;
             if labels & (1 << i) == 0 {
+                if member.info.path == LinkPath::DirectWithRelayOffer && host.peer_slot.contains_key(&peer) {
+                    return Err(bad(ErrorCode::InvalidCheckpoint, "unconfirmed direct route"));
+                }
                 continue;
             }
-            let peer = member.logical;
             if let Some(player) = host.peer_slot.get(&peer).and_then(|s| host.players.get_mut(s)) {
                 player.relay_label = true;
             } else if let Some(hello) = host.pending.get_mut(&peer).and_then(|p| p.hello.as_mut()) {
@@ -1375,7 +1378,7 @@ mod review_regressions {
         let mut a = TwangAuthority::init(&c, 41).unwrap();
         let t = Time::at_tick(1, 100).unwrap();
         clock(&mut a, 1);
-        a.on_event(t, joined(1)).unwrap();
+        a.on_event(t, joined_via(1, LinkPath::DirectWithRelayOffer)).unwrap();
         let hello = crate::proto::ToHost::Hello {
             name: "Guest".into(), style: crate::Style::palette(0), nonce: [7; 32],
         };
@@ -1388,6 +1391,9 @@ mod review_regressions {
         assert!(bytes.starts_with(RELAY_MAGIC));
         let restored = TwangAuthority::restore(&c, &bytes).unwrap();
         assert!(restored.host.players.values().next().unwrap().relay_label);
+        let mut missing = bytes.clone();
+        missing[RELAY_MAGIC.len()] = 0;
+        assert!(TwangAuthority::restore(&c, &missing).is_err());
         bytes[RELAY_MAGIC.len()] |= 0x80;
         assert!(TwangAuthority::restore(&c, &bytes).is_err());
     }

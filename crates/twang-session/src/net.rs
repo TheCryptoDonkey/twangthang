@@ -555,6 +555,14 @@ fn link_path(path: PathKind) -> LinkPath {
     }
 }
 
+fn host_path(path: PathKind, offered_relay: bool) -> LinkPath {
+    if path == PathKind::Direct && offered_relay {
+        LinkPath::DirectWithRelayOffer
+    } else {
+        link_path(path)
+    }
+}
+
 impl HostTransport for QuicHost {
     /// A virtual (Bluetooth) host with Fray's door key on signs every
     /// non-session welcome with its handle's one-time door key.
@@ -569,7 +577,8 @@ impl HostTransport for QuicHost {
                 HostEvent::Ready { .. } => self.ready = true,
                 HostEvent::Failed { reason } => self.failure = Some(reason),
                 HostEvent::PeerJoined { peer, path, pubkey, attestation, inbox_relays, admitted_by, .. } => {
-                    let path = link_path(path);
+                    let offered_relay = path == PathKind::Direct && h.announced().iter().any(|c| c.kind == "relay");
+                    let path = host_path(path, offered_relay);
                     let persona = PeerPersona { pubkey: pubkey.to_bytes(), attestation, inbox_relays };
                     if let Some(gate) = self.gate.as_mut() {
                         let join = JoinInfo {
@@ -833,6 +842,10 @@ mod tests {
         assert_eq!(link_path(PathKind::Direct), LinkPath::Direct);
         assert_eq!(link_path(PathKind::Virtual), LinkPath::Bluetooth);
         assert_eq!(link_path(PathKind::Relayed), LinkPath::Relayed);
+        assert_eq!(host_path(PathKind::Direct, false), LinkPath::Direct);
+        assert_eq!(host_path(PathKind::Direct, true), LinkPath::DirectWithRelayOffer);
+        assert_eq!(host_path(PathKind::Lan, true), LinkPath::Lan);
+        assert_eq!(host_path(PathKind::Relayed, true), LinkPath::Relayed);
     }
 
     /// The game's config bounds the lossy send queue, keeps the namespace and

@@ -21,6 +21,9 @@ pub enum LinkPath {
     Bot,
     /// Encrypted game traffic via a host-advertised UDP relay.
     Relayed,
+    /// Host only. A public direct claim where the host also offered a relay.
+    /// Pre-relay Fray called both routes direct. Wait for a capable Hello.
+    DirectWithRelayOffer,
 }
 
 /// A player's runtime key and persona attestation, as its link proved them

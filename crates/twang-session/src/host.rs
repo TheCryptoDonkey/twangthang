@@ -835,6 +835,9 @@ impl HostAuthority {
             pending: self
                 .pending
                 .iter()
+                // A pre-relay client may have labelled a relay direct.
+                // Do not show that claim while waiting for its Hello.
+                .filter(|(_, p)| p.path != LinkPath::DirectWithRelayOffer)
                 .map(|(&peer, p)| PendingPlayer {
                     peer,
                     link: link_kind(p.path),
@@ -2361,7 +2364,8 @@ impl HostAuthority {
         // by both generations. Test again here after any Bluetooth Accept wait.
         self.lobby_dirty = true;
         let adding_relay = path == LinkPath::Relayed;
-        if (adding_relay && (!relay_label || self.players.values().any(|p| !p.relay_label)))
+        if (path == LinkPath::DirectWithRelayOffer && !relay_label)
+            || (adding_relay && (!relay_label || self.players.values().any(|p| !p.relay_label)))
             || (!relay_label && self.players.values().any(|p| p.link == LinkKind::Relayed))
         {
             self.send_peer(peer, &ToClient::Reject { reason: RejectReason::Version });
@@ -3086,7 +3090,7 @@ fn link_kind(path: LinkPath) -> LinkKind {
     match path {
         LinkPath::Local => LinkKind::Local,
         LinkPath::Lan => LinkKind::Lan,
-        LinkPath::Direct => LinkKind::Direct,
+        LinkPath::Direct | LinkPath::DirectWithRelayOffer => LinkKind::Direct,
         LinkPath::Relayed => LinkKind::Relayed,
         LinkPath::Bluetooth => LinkKind::Bluetooth,
         LinkPath::Bot => LinkKind::Local,
@@ -3166,6 +3170,17 @@ mod tests {
                 proto::decode::<ToClient>(bytes), Ok(ToClient::Reject { reason: RejectReason::Version })
             )));
         };
+        // Older Fray versions call every non-LAN route Direct, including
+        // relay ingresses. The host cannot trust that label in this room.
+        host.on_net(join(7, LinkPath::DirectWithRelayOffer));
+        assert!(host.lobby().pending.is_empty());
+        host.on_net(hello(7, false));
+        refused(7);
+        assert_eq!(host.player_count(), 0);
+        host.on_net(join(7, LinkPath::DirectWithRelayOffer));
+        host.on_net(hello(7, true));
+        assert_eq!(host.lobby().players[0].link, LinkKind::Direct);
+        host.on_net(HostNetEvent::Left { peer: 7 });
         host.on_net(join(1, LinkPath::Direct));
         host.on_net(hello(1, false));
         host.on_net(hello(1, true)); // duplicate Hello cannot upgrade a seat
