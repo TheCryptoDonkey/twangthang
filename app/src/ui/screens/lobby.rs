@@ -1174,12 +1174,16 @@ pub fn seat_geometry(p: &egui::Painter, r: egui::Rect, k: SeatKind) -> SeatGeo {
     }
     let label_right = rx;
     let label_w = text_w(link_label(k.link), theme::ui_bold(11.0)).max(ms_w);
-    rx -= label_w + 10.0;
+    // On a narrow host screen RELAYED shares this row with READY and
+    // the kick button. Keep room for the name without shrinking the controls.
+    let narrow = widgets::narrow(r.width() + 32.0);
+    let gap = if narrow && k.link == LinkKind::Relayed { 6.0 } else { 10.0 };
+    rx -= label_w + gap;
     let mut ready = None;
     // My own READY is the big button under the list: no pill on my own seat (it is
     // the row that needs the room, for -/+).
     if k.ready && !k.me && k.link != LinkKind::Local {
-        let pw = if widgets::narrow(r.width() + 32.0) { 46.0 } else { 54.0 };
+        let pw = if narrow { 46.0 } else { 54.0 };
         ready = Some(egui::Rect::from_center_size(Pos2::new(rx - pw * 0.5, cy), egui::vec2(pw, 22.0)));
         rx -= pw + 6.0;
     }
