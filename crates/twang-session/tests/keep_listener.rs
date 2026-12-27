@@ -516,7 +516,7 @@ fn join_invite_is_admitted_with_a_live_invite_and_words_a_revoked_one_for_a_keep
     assert_eq!(*rig.clients[revoked].s.phase(), want);
     assert!(rig.run_until(CAP_MS, |r| matches!(r.clients[wrong_key].s.phase(), ClientPhase::Failed(_))));
     assert_eq!(*rig.clients[wrong_key].s.phase(), want);
-    // A code join with a code nobody answers keeps Fray's code wording.
+    // A code join with a code nobody answers is worded for a room code.
     let wrong_code = {
         let id = approved();
         let link = QuicClient::new(decented_net::join_with_relay(&rig.cfg, &id, "ZZZZZZ", Box::new(rig.hub.client())));
@@ -524,10 +524,7 @@ fn join_invite_is_admitted_with_a_live_invite_and_words_a_revoked_one_for_a_keep
     };
     assert!(rig.run_until(CAP_MS, |r| matches!(r.clients[wrong_code].s.phase(), ClientPhase::Failed(_))));
     let ClientPhase::Failed(text) = rig.clients[wrong_code].s.phase().clone() else { unreachable!() };
-    assert_eq!(
-        text,
-        "No host answered. Check the code, that the room is open and that both peers share a relay. [FindingHost]"
-    );
+    assert_eq!(text, "No game answered that code. Check the code and that the room is still open. [FindingHost]");
 }
 
 #[test]
@@ -537,9 +534,9 @@ fn join_failure_text_words_only_the_two_invite_failures_for_a_keep() {
     assert_eq!(words(FailReason::NoAnswer, JoinStage::FindingHost, true), format!("{} [FindingHost]", net::INVITE_NO_ANSWER));
     assert_eq!(words(FailReason::NotAdmitted, JoinStage::Connecting, true), format!("{} [Connecting]", net::INVITE_NOT_ADMITTED));
     assert!(!words(FailReason::NoAnswer, JoinStage::FindingHost, true).contains("Code"));
-    // Every other reason, and every code join, keeps Fray's words.
+    // A code nobody answers has its own words; every other reason keeps Fray's.
     assert_eq!(words(FailReason::RoomFull, JoinStage::Connecting, true), format!("{} [Connecting]", FailReason::RoomFull));
-    assert_eq!(words(FailReason::NoAnswer, JoinStage::FindingHost, false), format!("{} [FindingHost]", FailReason::NoAnswer));
+    assert_eq!(words(FailReason::NoAnswer, JoinStage::FindingHost, false), format!("{} [FindingHost]", net::CODE_NO_ANSWER));
     assert_eq!(words(FailReason::NotAdmitted, JoinStage::Connecting, false), format!("{} [Connecting]", FailReason::NotAdmitted));
 }
 

@@ -16,11 +16,6 @@ use std::sync::{Arc, Mutex};
 use twang_core::Tunables;
 
 const MAGIC: &[u8] = b"twang/fray-authority/v1\0";
-// v2 keeps the per-link Hello capability outside the LAN migration image.
-// A bit for each member in canonical order covers seated and held Hellos.
-// Keep producing and accepting v1 when there are no capabilities.
-const RELAY_MAGIC: &[u8] = b"twang/fray-authority/v2\0";
-const _: () = assert!(MAX_CONNECTIONS <= u16::BITS as usize);
 // The dedicated transport admits eight remote links, alongside eight local
 // bot links. A kicked bot stays mapped until its ordered Left arrives.
 const MAX_CONNECTIONS: usize = 2 * MAX_PLAYERS;
@@ -558,27 +553,15 @@ impl TwangAuthority {
             binding,
             game,
         };
-        let mut labels = 0u16;
-        for (i, member) in image.members.iter().enumerate() {
-            let peer = member.logical;
-            let seated = self.host.peer_slot.get(&peer).and_then(|s| self.host.players.get(s));
-            let held = self.host.pending.get(&peer).and_then(|p| p.hello.as_ref());
-            if seated.is_some_and(|p| p.relay_label) || held.is_some_and(|h| h.relay_label) {
-                labels |= 1 << i;
-            }
-        }
-        let mut bytes = if labels == 0 { MAGIC.to_vec() } else { RELAY_MAGIC.to_vec() };
-        if labels != 0 {
-            bytes.extend_from_slice(&labels.to_be_bytes());
-        }
         if options(MAX_CHECKPOINT_BYTES)
             .serialized_size(&image)
             .map_err(|_| AuthorityError::fault("checkpoint size"))?
-            .checked_add(bytes.len() as u64)
+            .checked_add(MAGIC.len() as u64)
             .is_none_or(|n| n > MAX_CHECKPOINT_BYTES as u64)
         {
             return Err(AuthorityError::fault("checkpoint bounds"));
         }
+        let mut bytes = MAGIC.to_vec();
         bytes.extend(
             options(MAX_CHECKPOINT_BYTES)
                 .serialize(&image)
@@ -637,18 +620,11 @@ impl Authority for TwangAuthority {
     }
     fn restore(config: &[u8], bytes: &[u8]) -> Result<Self, AuthorityError> {
         let parsed = AuthorityConfig::parse(config)?;
-        if bytes.len() > MAX_CHECKPOINT_BYTES {
-            return Err(bad(ErrorCode::InvalidCheckpoint, "checkpoint bounds"));
+        if bytes.len() > MAX_CHECKPOINT_BYTES || !bytes.starts_with(MAGIC) {
+            return Err(bad(ErrorCode::InvalidCheckpoint, "checkpoint bounds/magic"));
         }
-        let (body, labels) = if let Some(body) = bytes.strip_prefix(MAGIC) {
-            (body, 0)
-        } else if let Some([hi, lo, body @ ..]) = bytes.strip_prefix(RELAY_MAGIC) {
-            (body, u16::from_be_bytes([*hi, *lo]))
-        } else {
-            return Err(bad(ErrorCode::InvalidCheckpoint, "checkpoint magic"));
-        };
         let image: Image = options(MAX_CHECKPOINT_BYTES)
-            .deserialize(body)
+            .deserialize(&bytes[MAGIC.len()..])
             .map_err(|_| bad(ErrorCode::InvalidCheckpoint, "checkpoint encoding"))?;
         if image.schema != 1 {
             return Err(bad(ErrorCode::UnsupportedVersion, "checkpoint schema"));
@@ -749,27 +725,6 @@ impl Authority for TwangAuthority {
             {
                 return Err(bad(ErrorCode::InvalidCheckpoint, "pending persona binding"));
             }
-        }
-        for (i, member) in members.values().enumerate() {
-            let peer = member.logical;
-            if labels & (1 << i) == 0 {
-                if member.info.path == LinkPath::DirectWithRelayOffer && host.peer_slot.contains_key(&peer) {
-                    return Err(bad(ErrorCode::InvalidCheckpoint, "unconfirmed direct route"));
-                }
-                continue;
-            }
-            if let Some(player) = host.peer_slot.get(&peer).and_then(|s| host.players.get_mut(s)) {
-                player.relay_label = true;
-            } else if let Some(hello) = host.pending.get_mut(&peer).and_then(|p| p.hello.as_mut()) {
-                hello.relay_label = true;
-            } else {
-                return Err(bad(ErrorCode::InvalidCheckpoint, "missing Hello for relay label"));
-            }
-        }
-        if host.players.values().any(|p| p.link == crate::proto::LinkKind::Relayed)
-            && host.players.values().any(|p| !p.relay_label)
-        {
-            return Err(bad(ErrorCode::InvalidCheckpoint, "incompatible relay lobby"));
         }
         let authority = Self {
             host,
@@ -1372,65 +1327,73 @@ mod review_regressions {
             checkpoint::checkpoint(&native).unwrap().1
         );
     }
+    fn hello(id: u64) -> crate::proto::ToHost {
+        crate::proto::ToHost::Hello {
+            name: format!("Guest {id}"),
+            style: crate::Style::palette(id as u8),
+            nonce: [id as u8; 32],
+        }
+    }
+
     #[test]
-    fn relay_negotiation_survives_dedicated_restore() {
+    fn a_relayed_seat_and_a_held_bluetooth_hello_survive_a_restore() {
+        use crate::proto::LinkKind;
+        let c = config();
+        let t = Time::at_tick(1, 100).unwrap();
+        for held in [false, true] {
+            let mut a = TwangAuthority::init(&c, 41).unwrap();
+            clock(&mut a, 1);
+            if held {
+                a.on_event(t, joined_via(2, LinkPath::Bluetooth)).unwrap();
+                send(&mut a, 1, 2, hello(2));
+            }
+            a.on_event(t, joined_via(1, LinkPath::Relayed)).unwrap();
+            send(&mut a, 1, 1, hello(1));
+            a.tick(t).unwrap();
+            let bytes = a.checkpoint().unwrap();
+            let mut restored = TwangAuthority::restore(&c, &bytes).unwrap();
+            assert_eq!(restored.checkpoint().unwrap(), bytes, "the same image again");
+            let links = |a: &TwangAuthority| a.host.lobby().players.iter().map(|p| p.link).collect::<Vec<_>>();
+            assert_eq!(links(&restored), [LinkKind::Relayed]);
+            assert_eq!(restored.host.pending.len(), usize::from(held));
+            if held {
+                // The held Hello is still good: the host's Accept seats the joiner.
+                let pending = &restored.host.lobby().pending[0];
+                assert!(pending.link == LinkKind::Bluetooth && pending.awaiting_accept);
+                clock(&mut restored, 2);
+                let t = Time::at_tick(2, 100).unwrap();
+                restored.on_event(t, Event::Control(Control::Accept(2).to_bytes().unwrap())).unwrap();
+                restored.tick(t).unwrap();
+                assert!(restored.host.pending.is_empty());
+                assert_eq!(links(&restored), [LinkKind::Relayed, LinkKind::Bluetooth]);
+            }
+        }
+    }
+
+    /// A match saved by an app on an older protocol is refused, not misread.
+    #[test]
+    fn a_checkpoint_from_an_older_protocol_is_refused() {
         let c = config();
         let mut a = TwangAuthority::init(&c, 41).unwrap();
         let t = Time::at_tick(1, 100).unwrap();
         clock(&mut a, 1);
-        a.on_event(t, joined_via(1, LinkPath::DirectWithRelayOffer)).unwrap();
-        let hello = crate::proto::ToHost::Hello {
-            name: "Guest".into(), style: crate::Style::palette(0), nonce: [7; 32],
-        };
-        a.on_event(t, Event::Message {
-            player: PlayerId(1), delivery: Delivery::Reliable,
-            bytes: crate::proto::encode_hello(&hello).unwrap(),
-        }).unwrap();
+        a.on_event(t, joined(1)).unwrap();
+        send(&mut a, 1, 1, hello(1));
         a.tick(t).unwrap();
-        let mut bytes = a.checkpoint().unwrap();
-        assert!(bytes.starts_with(RELAY_MAGIC));
-        let restored = TwangAuthority::restore(&c, &bytes).unwrap();
-        assert!(restored.host.players.values().next().unwrap().relay_label);
-        // A legacy envelope omits the entire two-byte capability mask.
-        let mut missing = MAGIC.to_vec();
-        missing.extend_from_slice(&bytes[RELAY_MAGIC.len() + 2..]);
-        assert!(TwangAuthority::restore(&c, &missing).is_err());
-        bytes[RELAY_MAGIC.len()] |= 0x80;
-        assert!(TwangAuthority::restore(&c, &bytes).is_err());
-    }
-
-    #[test]
-    fn bluetooth_accept_after_restore_checks_the_current_relay_roster() {
-        let c = config();
-        for capable in [false, true] {
-            let mut a = TwangAuthority::init(&c, 41).unwrap();
-            let t = Time::at_tick(1, 100).unwrap();
-            clock(&mut a, 1);
-            // Reverse the member order relative to the connection order.
-            for (id, path) in [(2, LinkPath::Bluetooth), (1, LinkPath::Relayed)] {
-                a.on_event(t, joined_via(id, path)).unwrap();
-                let hello = crate::proto::ToHost::Hello {
-                    name: format!("Guest {id}"), style: crate::Style::palette(id as u8), nonce: [id as u8; 32],
-                };
-                let bytes = if id == 1 || capable {
-                    crate::proto::encode_hello(&hello)
-                } else {
-                    crate::proto::encode(&hello)
-                }.unwrap();
-                a.on_event(t, Event::Message { player: PlayerId(id), delivery: Delivery::Reliable, bytes }).unwrap();
-            }
-            a.tick(t).unwrap();
-            let mut restored = TwangAuthority::restore(&c, &a.checkpoint().unwrap()).unwrap();
-            assert_eq!(restored.host.player_count(), 1);
-            assert_eq!(restored.host.pending.len(), 1);
-            clock(&mut restored, 2);
-            let t = Time::at_tick(2, 100).unwrap();
-            restored.on_event(t, Event::Control(Control::Accept(2).to_bytes().unwrap())).unwrap();
-            restored.tick(t).unwrap();
-            assert!(restored.host.pending.is_empty());
-            assert_eq!(restored.host.player_count(), if capable { 2 } else { 1 });
-            assert!(restored.host.lobby().players.iter().any(|p| p.link == crate::proto::LinkKind::Relayed));
-        }
+        let bytes = a.checkpoint().unwrap();
+        let with_protocol = |v: u8| {
+            let mut image: Image = options(MAX_CHECKPOINT_BYTES).deserialize(&bytes[MAGIC.len()..]).unwrap();
+            // The game image is its magic, a four-byte schema, then the protocol.
+            let at = checkpoint::MAGIC.len() + 4;
+            assert_eq!(image.game[at], crate::proto::PROTO_VERSION);
+            image.game[at] = v;
+            let mut out = MAGIC.to_vec();
+            out.extend(options(MAX_CHECKPOINT_BYTES).serialize(&image).unwrap());
+            out
+        };
+        assert!(TwangAuthority::restore(&c, &with_protocol(crate::proto::PROTO_VERSION)).is_ok());
+        let Err(refused) = TwangAuthority::restore(&c, &with_protocol(14)) else { panic!("a v14 checkpoint was restored") };
+        assert_eq!(refused.code, ErrorCode::InvalidCheckpoint);
     }
 
     #[test]

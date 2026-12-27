@@ -40,7 +40,8 @@ use twang_core::{BallEntry, BallId, Exit, FieldSnapshot, Mode, Slot, Tunables, V
 /// (a Keep's return pass and a polite remove); an older v13 app drops both as undecodable.
 /// v14: a Bluetooth joiner gets the host's runtime key only in HostKey, after Accept
 /// (`ToClient::HostKey`, appended last).
-pub const PROTO_VERSION: u8 = 14;
+/// v15: `LinkKind::Relayed`, appended last (a player who came in through the host's relay).
+pub const PROTO_VERSION: u8 = 15;
 /// Largest encoded message, version byte included.
 pub const MAX_MSG: usize = 1024;
 /// Longest player name (characters).
@@ -450,7 +451,7 @@ pub enum LinkKind {
     /// A Bluetooth LE link (off-grid play). Appended last: the wire index of
     /// the older variants is unchanged.
     Bluetooth,
-    /// Only sent to peers that advertised relay labels in their Hello.
+    /// Through a relay the host advertises. Appended last (v15).
     Relayed,
 }
 
@@ -580,30 +581,6 @@ pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, WireError> {
     Ok(out)
 }
 
-// v14 decoders explicitly allow trailing bytes. Append the capability to the
-// existing Hello so older hosts can still read it without a second round trip.
-// Only an exact extension after the entire message opts in, never a matching
-// nonce suffix. It says nothing about the route actually taken.
-const RELAY_LABEL_V1: &[u8] = b"TW-RLY1";
-
-pub(crate) fn encode_hello(hello: &ToHost) -> Result<Vec<u8>, WireError> {
-    debug_assert!(matches!(hello, ToHost::Hello { .. }));
-    let mut bytes = encode(hello)?;
-    bytes.extend_from_slice(RELAY_LABEL_V1);
-    if bytes.len() > MAX_MSG {
-        return Err(WireError::TooLarge(bytes.len()));
-    }
-    Ok(bytes)
-}
-
-pub(crate) fn supports_relay_label(hello: &ToHost, bytes: &[u8]) -> bool {
-    matches!(hello, ToHost::Hello { .. })
-        && bytes.ends_with(RELAY_LABEL_V1)
-        && bincode::serialized_size(hello).is_ok_and(|len| {
-            bytes.len() == 1 + len as usize + RELAY_LABEL_V1.len()
-        })
-}
-
 /// Decode, checking the version byte and the size cap.
 pub fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, WireError> {
     if bytes.len() > MAX_MSG {
@@ -694,19 +671,10 @@ mod tests {
     }
 
     #[test]
-    fn hello_extension_preserves_v14_and_requires_an_exact_capability() {
-        let mut nonce = [3; 32];
-        nonce[25..].copy_from_slice(RELAY_LABEL_V1);
-        let hello = ToHost::Hello { name: "Guest".into(), style: Style::palette(1), nonce };
-        let old = encode(&hello).unwrap();
-        let current = encode_hello(&hello).unwrap();
-        assert_eq!(decode::<ToHost>(&current), Ok(hello.clone()));
-        assert_eq!(current.strip_suffix(RELAY_LABEL_V1), Some(old.as_slice()));
-        assert!(!supports_relay_label(&hello, &old));
-        assert!(supports_relay_label(&hello, &current));
-        assert!(!supports_relay_label(&hello, &[current, RELAY_LABEL_V1.to_vec()].concat()));
-        assert_eq!(variant_index(&LinkKind::Bluetooth), 3);
-        assert_eq!(variant_index(&LinkKind::Relayed), 4);
+    fn link_kind_wire_indices_are_fixed_and_relayed_is_last() {
+        for (i, k) in [LinkKind::Local, LinkKind::Lan, LinkKind::Direct, LinkKind::Bluetooth, LinkKind::Relayed].iter().enumerate() {
+            assert_eq!(variant_index(k), i as u32, "{k:?}");
+        }
     }
 
     #[test]
@@ -811,10 +779,10 @@ mod tests {
     #[test]
     fn an_older_protocol_version_is_refused_at_the_version_byte() {
         // `LinkKind::Bluetooth` and split/fuse travel on the wire: old peers must be told "update", not misparse.
-        assert_eq!(PROTO_VERSION, 14);
+        assert_eq!(PROTO_VERSION, 15);
         let b = encode(&ToHost::Ready(true)).unwrap();
-        assert_eq!(b[0], 14);
-        for old in [4u8, 5, 6, 7, 8, 9, 10, 11, 12, 13] {
+        assert_eq!(b[0], 15);
+        for old in [4u8, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] {
             let mut v = b.clone();
             v[0] = old;
             assert_eq!(decode::<ToHost>(&v), Err(WireError::Version(old)));
@@ -1202,8 +1170,8 @@ mod tests {
         assert_eq!(variant_index(&migration), 18);
         assert_eq!(variant_index(&pass), 19);
         assert_eq!(variant_index(&removed), 20);
-        // (v14 later bumped the version for `ToClient::HostKey`; these two kept their indices.)
-        assert_eq!(PROTO_VERSION, 14);
+        // (v14 and v15 later bumped the version for `ToClient::HostKey` and `LinkKind::Relayed`; these two kept their indices.)
+        assert_eq!(PROTO_VERSION, 15);
         // Both fit, with the name-length reason at its cap.
         assert!(encode(&pass).unwrap().len() < MAX_MSG);
         let long = ToClient::Removed { reason: "\u{1F600}".repeat(MAX_REMOVED_REASON_CHARS) };

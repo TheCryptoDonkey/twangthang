@@ -139,8 +139,6 @@ struct Pending {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PendingHello {
-    #[serde(skip)]
-    relay_label: bool,
     name: String,
     style: Style,
     /// The joiner's latest freshness nonce: the `Hello` one, then each `Fresh`
@@ -337,10 +335,6 @@ pub struct MatchSummary {
     wanted: Style,
     ready: bool,
     link: LinkKind,
-    // Per-connection capability. A migrating LAN room has fixed membership.
-    // The dedicated authority preserves these flags outside the LAN image.
-    #[serde(skip)]
-    relay_label: bool,
     /// In tenths, 5..=15 (lobby only; fixed at Start).
     handicap: u8,
     persona: Option<PeerPersona>,
@@ -835,9 +829,6 @@ impl HostAuthority {
             pending: self
                 .pending
                 .iter()
-                // A pre-relay client may have labelled a relay direct.
-                // Do not show that claim while waiting for its Hello.
-                .filter(|(_, p)| p.path != LinkPath::DirectWithRelayOffer)
                 .map(|(&peer, p)| PendingPlayer {
                     peer,
                     link: link_kind(p.path),
@@ -1402,7 +1393,7 @@ impl HostAuthority {
         self.lobby_dirty = true;
         if p.hello.is_some() {
             let Some(Pending { path, persona, hello: Some(h), .. }) = self.pending.remove(&peer) else { return true };
-            self.seat(peer, path, persona, &h.name, h.style, h.nonce, h.nonce_at, h.relay_label);
+            self.seat(peer, path, persona, &h.name, h.style, h.nonce, h.nonce_at);
         }
         true
     }
@@ -1645,7 +1636,7 @@ impl HostAuthority {
         }
         if self.lobby_dirty {
             self.lobby_dirty = false;
-            self.broadcast_lobby();
+            self.broadcast(&ToClient::Lobby(self.lobby()));
         }
         Ok(())
     }
@@ -1823,7 +1814,8 @@ impl HostAuthority {
         }
         if self.lobby_dirty {
             self.lobby_dirty = false;
-            self.broadcast_lobby();
+            let l = self.lobby();
+            self.broadcast(&ToClient::Lobby(l));
         }
     }
 
@@ -2045,7 +2037,7 @@ impl HostAuthority {
             }
             HostNetEvent::Left { peer } => self.on_left(peer),
             HostNetEvent::Reliable { peer, bytes } => match proto::decode::<ToHost>(&bytes) {
-                Ok(msg) => self.on_msg(peer, msg, &bytes),
+                Ok(msg) => self.on_msg(peer, msg),
                 Err(WireError::Version(v)) => {
                     log::warn!("[host] peer {peer} speaks protocol {v}; refusing");
                     self.send_peer(peer, &ToClient::Reject { reason: RejectReason::Version });
@@ -2230,7 +2222,7 @@ impl HostAuthority {
         self.migration_inbox.push((slot, got));
     }
 
-    fn on_msg(&mut self, peer: PeerKey, msg: ToHost, bytes: &[u8]) {
+    fn on_msg(&mut self, peer: PeerKey, msg: ToHost) {
         // Migration setup is surfaced, never game input: not even liveness.
         if let ToHost::Migration(part) = msg {
             return self.on_migration(peer, part);
@@ -2239,7 +2231,7 @@ impl HostAuthority {
             p.last_heard = self.now;
         }
         if let ToHost::Hello { name, style, nonce } = &msg {
-            self.on_hello(peer, name, *style, *nonce, proto::supports_relay_label(&msg, bytes));
+            self.on_hello(peer, name, *style, *nonce);
             return;
         }
         if let ToHost::Ping { id, client_t } = msg {
@@ -2315,7 +2307,7 @@ impl HostAuthority {
         }
     }
 
-    fn on_hello(&mut self, peer: PeerKey, name: &str, style: Style, nonce: [u8; 32], relay_label: bool) {
+    fn on_hello(&mut self, peer: PeerKey, name: &str, style: Style, nonce: [u8; 32]) {
         // Whatever arrives is pulled inside the brightness floor: a modified client cannot send an invisible colour.
         let style = crate::sanity::style(style);
         let security_now = self.security_now();if self.peer_slot.contains_key(&peer) {
@@ -2335,40 +2327,27 @@ impl HostAuthority {
             // Bluetooth: anyone in range can open a link. Hold the Hello until
             // the host taps Accept; nobody is seated, told the roster or counted.
             if p.hello.is_none() {
-                p.hello = Some(PendingHello { relay_label, name: name.to_string(), style, nonce, at: security_now, nonce_at: security_now, });
+                p.hello = Some(PendingHello { name: name.to_string(), style, nonce, at: security_now, nonce_at: security_now, });
                 self.lobby_dirty = true;
             }
             return;
         }
         let Some(Pending { path, persona, .. }) = self.pending.remove(&peer) else { return ;};
         let now = security_now;
-        self.seat(peer, path, persona, name, style, nonce, now, relay_label);
+        self.seat(peer, path, persona, name, style, nonce, now);
     }
 
     /// Give a pending peer (that said Hello and is allowed in) a seat, or the
     /// reason it cannot have one. `nonce_at`: when the host took `nonce`, so
     /// the `Fresh` rate limit runs on from there instead of restarting.
     #[allow(clippy::too_many_arguments)]
-    fn seat(&mut self, peer: PeerKey, path: LinkPath, persona: Option<PeerPersona>, name: &str, style: Style, nonce: [u8; 32], nonce_at: u64, relay_label: bool) {
+    fn seat(&mut self, peer: PeerKey, path: LinkPath, persona: Option<PeerPersona>, name: &str, style: Style, nonce: [u8; 32], nonce_at: u64) {
         // An armed room's roster is fixed by its committed membership (a
         // joiner held at the arming boundary, or arriving after, has no seat
         // in it): refused like a match in progress.
         if self.phase != HostPhase::Lobby || self.migration_armed() {
             self.send_peer(peer, &ToClient::Reject { reason: RejectReason::InProgress });
             // Refused, not banned: they may join the next lobby (rematch).
-            self.transport.disconnect(peer);
-            return;
-        }
-        // Never evict an existing seat to change lobby vocabulary. Only the
-        // newcomer needs to retry, and the normal v14 update reason is readable
-        // by both generations. Test again here after any Bluetooth Accept wait.
-        self.lobby_dirty = true;
-        let adding_relay = path == LinkPath::Relayed;
-        if (path == LinkPath::DirectWithRelayOffer && !relay_label)
-            || (adding_relay && (!relay_label || self.players.values().any(|p| !p.relay_label)))
-            || (!relay_label && self.players.values().any(|p| p.link == LinkKind::Relayed))
-        {
-            self.send_peer(peer, &ToClient::Reject { reason: RejectReason::Version });
             self.transport.disconnect(peer);
             return;
         }
@@ -2396,7 +2375,7 @@ impl HostAuthority {
         let seq = self.seats_taken;
         self.players.insert(
             slot,
-            Player { slot, peer: Some(peer), name: clean_name(name), style, wanted: style, ready: false, link, relay_label, handicap: HANDICAP_DEFAULT, persona, nonce, last_fresh: nonce_at, post_match: false, last_heard: self.now, bot, seq },
+            Player { slot, peer: Some(peer), name: clean_name(name), style, wanted: style, ready: false, link, handicap: HANDICAP_DEFAULT, persona, nonce, last_fresh: nonce_at, post_match: false, last_heard: self.now, bot, seq },
         );
         self.recolor();
         // Bots are never epoch members: only a person joining starts an epoch.
@@ -3064,16 +3043,6 @@ impl HostAuthority {
         }
     }
 
-    fn broadcast_lobby(&mut self) {
-        let mut lobby = self.lobby();
-        // A pending peer is visible before Hello. Never put a new enum value
-        // on the wire to a seated legacy player, even during confirmation.
-        if self.players.values().any(|p| !p.relay_label) {
-            lobby.pending.retain(|p| p.link != LinkKind::Relayed);
-        }
-        self.broadcast(&ToClient::Lobby(lobby));
-    }
-
     fn broadcast(&mut self, msg: &ToClient) {
         let Ok(b) = proto::encode(msg) else {
             log::error!("[host] cannot encode {msg:?}");
@@ -3090,7 +3059,7 @@ fn link_kind(path: LinkPath) -> LinkKind {
     match path {
         LinkPath::Local => LinkKind::Local,
         LinkPath::Lan => LinkKind::Lan,
-        LinkPath::Direct | LinkPath::DirectWithRelayOffer => LinkKind::Direct,
+        LinkPath::Direct => LinkKind::Direct,
         LinkPath::Relayed => LinkKind::Relayed,
         LinkPath::Bluetooth => LinkKind::Bluetooth,
         LinkPath::Bot => LinkKind::Local,
@@ -3153,68 +3122,82 @@ mod tests {
         fn shutdown(&mut self) {}
     }
 
+    fn joined(peer: PeerKey, path: LinkPath) -> HostNetEvent {
+        HostNetEvent::Joined { peer, path, persona: None }
+    }
+    fn guest_hello(peer: PeerKey) -> HostNetEvent {
+        let msg = ToHost::Hello { name: format!("Guest {peer}"), style: Style::palette(0), nonce: [peer as u8; 32] };
+        HostNetEvent::Reliable { peer, bytes: proto::encode(&msg).unwrap() }
+    }
+
     #[test]
-    fn relay_labels_preserve_seated_peers_in_both_join_orders() {
+    fn a_v14_hello_is_refused_without_a_ban_and_the_room_is_unchanged() {
+        for path in [LinkPath::Lan, LinkPath::Direct, LinkPath::Relayed] {
+            let calls = Calls::default();
+            let mut host = HostAuthority::new(Box::new(calls.clone()), HostConfig::default());
+            for (peer, path) in [(1, LinkPath::Lan), (2, LinkPath::Relayed)] {
+                host.on_net(joined(peer, path));
+                host.on_net(guest_hello(peer));
+            }
+            let before = host.lobby();
+            assert_eq!(before.players.len(), 2);
+            host.on_net(joined(3, path));
+            let HostNetEvent::Reliable { mut bytes, .. } = guest_hello(3) else { unreachable!() };
+            bytes[0] = 14;
+            host.on_net(HostNetEvent::Reliable { peer: 3, bytes });
+            {
+                let c = calls.0.lock().unwrap();
+                assert_eq!((c.0.as_slice(), c.1.as_slice()), (&[][..], &[3][..]), "disconnected, never banned");
+                let told: Vec<_> = c.2.iter().filter(|(p, _)| *p == 3).map(|(_, b)| proto::decode::<ToClient>(b).unwrap()).collect();
+                assert_eq!(told, [ToClient::Reject { reason: RejectReason::Version }]);
+            }
+            assert_eq!(host.lobby().players, before.players);
+            // The transport reports the closed link, and the row goes with it.
+            host.on_net(HostNetEvent::Left { peer: 3 });
+            assert_eq!(host.lobby(), before);
+        }
+    }
+
+    #[test]
+    fn the_host_sees_and_can_kick_direct_and_relayed_joiners_before_their_hello() {
         let calls = Calls::default();
         let mut host = HostAuthority::new(Box::new(calls.clone()), HostConfig::default());
-        let join = |peer, path| HostNetEvent::Joined { peer, path, persona: None };
-        let hello = |peer, modern| {
-            let msg = ToHost::Hello { name: "Guest".into(), style: Style::palette(0), nonce: [7; 32] };
-            let bytes = if modern { proto::encode_hello(&msg) } else { proto::encode(&msg) }.unwrap();
-            HostNetEvent::Reliable { peer, bytes }
-        };
-        let refused = |peer| {
-            let log = calls.0.lock().unwrap();
-            assert!(log.0.is_empty() && log.1.contains(&peer));
-            assert!(log.2.iter().any(|(p, bytes)| *p == peer && matches!(
-                proto::decode::<ToClient>(bytes), Ok(ToClient::Reject { reason: RejectReason::Version })
-            )));
-        };
-        // Older Fray versions call every non-LAN route Direct, including
-        // relay ingresses. The host cannot trust that label in this room.
-        host.on_net(join(7, LinkPath::DirectWithRelayOffer));
-        assert!(host.lobby().pending.is_empty());
-        host.on_net(hello(7, false));
-        refused(7);
-        assert_eq!(host.player_count(), 0);
-        host.on_net(join(7, LinkPath::DirectWithRelayOffer));
-        host.on_net(hello(7, true));
-        assert_eq!(host.lobby().players[0].link, LinkKind::Direct);
-        host.on_net(HostNetEvent::Left { peer: 7 });
-        host.on_net(join(1, LinkPath::Direct));
-        host.on_net(hello(1, false));
-        host.on_net(hello(1, true)); // duplicate Hello cannot upgrade a seat
-        host.on_net(join(2, LinkPath::Lan));
-        host.on_net(hello(2, true));
-        host.on_net(join(3, LinkPath::Relayed));
-        host.broadcast_lobby();
-        let messages = calls.0.lock().unwrap().2.clone();
-        let last = &messages.iter().rev().find(|(p, _)| *p == 1).unwrap().1;
-        let ToClient::Lobby(old) = proto::decode(last).unwrap() else { panic!("missing lobby") };
-        assert!(old.pending.is_empty());
-        assert_eq!(old.players.len(), 2);
-        host.on_net(hello(3, true));
-        refused(3);
-        assert_eq!(host.player_count(), 2);
-        host.on_net(HostNetEvent::Left { peer: 1 });
-        host.on_net(join(3, LinkPath::Relayed));
-        host.on_net(hello(3, true));
-        assert_eq!(host.player_count(), 2);
-        assert!(host.lobby().players.iter().any(|p| p.link == LinkKind::Relayed));
-        host.on_net(join(4, LinkPath::Direct));
-        host.on_net(hello(4, false));
-        refused(4);
-        host.on_net(join(5, LinkPath::Relayed));
-        host.on_net(hello(5, false));
-        refused(5);
-        host.on_net(join(6, LinkPath::Direct));
-        host.on_net(hello(6, true));
-        assert_eq!(host.player_count(), 3);
-        host.on_net(HostNetEvent::Left { peer: 3 });
-        host.on_net(join(3, LinkPath::Lan));
-        host.on_net(hello(3, false));
-        assert_eq!(host.player_count(), 3);
-        assert!(host.lobby().players.iter().all(|p| p.link != LinkKind::Relayed));
+        host.on_net(joined(1, LinkPath::Direct));
+        host.on_net(joined(2, LinkPath::Relayed));
+        let pending = |host: &HostAuthority| host.lobby().pending.iter().map(|p| (p.peer, p.link)).collect::<Vec<_>>();
+        assert_eq!(pending(&host), [(1, LinkKind::Direct), (2, LinkKind::Relayed)]);
+        assert!(host.kick_pending(2));
+        assert_eq!(pending(&host), [(1, LinkKind::Direct)]);
+        assert!(host.kick_pending(1));
+        assert!(pending(&host).is_empty());
+        assert_eq!(calls.0.lock().unwrap().0, [2, 1]);
+    }
+
+    #[test]
+    fn relayed_direct_and_lan_players_share_a_lobby_in_any_join_order() {
+        let paths = [(LinkPath::Lan, LinkKind::Lan), (LinkPath::Direct, LinkKind::Direct), (LinkPath::Relayed, LinkKind::Relayed)];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let calls = Calls::default();
+            let mut host = HostAuthority::new(Box::new(calls.clone()), HostConfig::default());
+            for (i, &p) in order.iter().enumerate() {
+                let peer = i as PeerKey + 1;
+                host.on_net(joined(peer, paths[p].0));
+                host.on_net(guest_hello(peer));
+            }
+            host.update(10);
+            let want = order.map(|p| paths[p].1);
+            assert_eq!(host.lobby().players.iter().map(|p| p.link).collect::<Vec<_>>(), want);
+            // Every seat is sent the same labels, and nobody was turned away.
+            let c = calls.0.lock().unwrap();
+            assert!(c.0.is_empty() && c.1.is_empty(), "{order:?}");
+            for peer in 1..=3 {
+                let sent = c.2.iter().rev().filter(|(p, _)| *p == peer).find_map(|(_, b)| match proto::decode(b) {
+                    Ok(ToClient::Lobby(l)) => Some(l.players.iter().map(|p| p.link).collect::<Vec<_>>()),
+                    _ => None,
+                });
+                assert_eq!(sent.as_deref(), Some(&want[..]), "{order:?} seat {peer}");
+            }
+        }
     }
 
     #[test]
@@ -3527,7 +3510,6 @@ mod tests {
                             needs_accept: true,
                             accepted: false,
                             hello: held.then_some(PendingHello {
-                                relay_label: false,
                                 name: "Guest".into(),
                                 style: Style::palette(0),
                                 nonce: [7; 32],
@@ -3541,7 +3523,7 @@ mod tests {
                     if accept {
                         assert_eq!(host.accept_pending(7), !expired);
                     } else {
-                        host.on_hello(7, "Guest", Style::palette(0), [7; 32], false);
+                        host.on_hello(7, "Guest", Style::palette(0), [7; 32]);
                     }
                     assert_eq!(
                         host.now, 100,
@@ -3583,7 +3565,6 @@ mod tests {
                     needs_accept: true,
                     accepted: false,
                     hello: held.then_some(PendingHello {
-                        relay_label: false,
                         name: "Guest".into(),
                         style: Style::palette(0),
                         nonce: [7; 32],
@@ -3648,7 +3629,6 @@ mod tests {
                     needs_accept: true,
                     accepted: false,
                     hello: Some(PendingHello {
-                        relay_label: false,
                         name: "Guest".into(),
                         style: Style::palette(0),
                         nonce: [7; 32],
@@ -3666,7 +3646,7 @@ mod tests {
                 path: LinkPath::Lan,
                 persona: None,
             });
-            host.on_hello(8, "Lan", Style::palette(1), [8; 32], false);
+            host.on_hello(8, "Lan", Style::palette(1), [8; 32]);
             assert_eq!(host.peer_slot.contains_key(&8), !armed);
             assert!(!host.pending.contains_key(&8));
             assert_eq!(host.players.len(), if armed { 0 } else { 2 });

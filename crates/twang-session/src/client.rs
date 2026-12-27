@@ -1761,10 +1761,7 @@ impl ClientSession {
         }
         self.last_fresh_at = self.presence_now;
         self.said_hello = true;
-        match proto::encode_hello(&hello) {
-            Ok(bytes) => self.transport.send_reliable(bytes),
-            Err(e) => self.phase = ClientPhase::Failed(format!("Cannot send join request: {e:?}")),
-        }
+        self.send(&hello);
     }
 
     /// Leave the room (also: decline the host on the confirm screen).
